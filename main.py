@@ -24,6 +24,7 @@ import tempfile
 import wave
 import time
 import sys
+import platform
 import numpy as np
 import sounddevice as sd
 import speech_recognition as sr
@@ -31,7 +32,49 @@ from vosk import Model, KaldiRecognizer
 from gtts import gTTS
 from playsound import playsound
 from groq import Groq
-import RPi.GPIO as GPIO
+
+# ─────────────────────────────────────────────
+# Conditional GPIO import (Raspberry Pi only)
+# ─────────────────────────────────────────────
+IS_RASPBERRY_PI = platform.machine() in ['armv7l', 'armv6l', 'aarch64']
+try:
+    import RPi.GPIO as GPIO
+    HAS_GPIO = True
+except (ImportError, RuntimeError):
+    HAS_GPIO = False
+    # Create dummy GPIO class for testing on Windows
+    class GPIO:
+        BCM = None
+        IN = None
+        OUT = None
+        LOW = 0
+        HIGH = 1
+        FALLING = 'FALLING'
+        PUD_UP = None
+        
+        @staticmethod
+        def setmode(mode):
+            pass
+        
+        @staticmethod
+        def setup(pin, mode, pull_up_down=None):
+            pass
+        
+        @staticmethod
+        def output(pin, state):
+            pass
+        
+        @staticmethod
+        def input(pin):
+            return GPIO.HIGH
+        
+        @staticmethod
+        def wait_for_edge(pin, edge):
+            pass
+        
+        @staticmethod
+        def cleanup():
+            pass
 
 # ─────────────────────────────────────────────
 # GPIO PIN SETUP
@@ -48,9 +91,10 @@ GPIO.output(LED_PIN, GPIO.LOW)
 # SETTINGS
 # ─────────────────────────────────────────────
 SAMPLE_RATE     = 16000
-SILENCE_SECONDS = 2.0
-MAX_SECONDS     = 30
-SILENCE_THRESH  = 500
+SILENCE_SECONDS = 1.5  # Reduced for faster response
+MAX_SECONDS     = 20   # Reduced max recording time
+SILENCE_THRESH  = 0.02 # Normalized threshold (0-1 range for amplitude)
+MIN_SPEECH_TIME = 0.5  # Minimum speech duration before processing
 
 MODEL_EN = "model_en"
 MODEL_HI = "model_hi"
@@ -60,6 +104,18 @@ GTTS_LANG = {
     "hindi":   "hi",
     "kannada": "kn",
 }
+
+EXIT_KEYWORDS = [
+    # English
+    "stop", "exit", "goodbye", "bye", "quit", "end", "bye bye", "see you",
+    # Hindi
+    "ruko", "ruk", "band karo", "band kar", "exit karo", "bye bye",
+    "thik hai", "bas", "enough", "vidaai", "vidai", "tata", "chhodo",
+    "band kar do", "aap rok do", "ho gaya", "bas kar",
+    # Kannada
+    "mundha", "hoydu", "thagodu", "sigbeku", "banda madi", "banda koli",
+    "sigala", "sigalu", "halt", "stop maadi", "mundhe"
+]
 
 SOS_KEYWORDS = [
     "help", "emergency", "danger", "bachao", "madad", "maaro",
@@ -92,7 +148,28 @@ POLICE_CONNECT = {
     "kannada": "Nanu neredaa call maadalu aagadu. Ippade 100 dial maadi. Nimma sthaana spashtagaagi heluttaa iri. Neevu eka alla.",
 }
 
-SYSTEM_PROMPT = """You are Saheli, a warm and caring voice assistant made for rural women in India.
+STARTUP_MESSAGE = {
+    "english": "Hello! I am Saheli, your voice assistant. Press the button to speak. Say goodbye or stop to exit.",
+    "hindi": "Namaste! Main Saheli hoon, aapki voice assistant. Button daba kar boliye. Alvida bolne ke liye goodbye ya stop kahiye.",
+    "kannada": "Namaskara! Nanu Saheli, nimma voice assistant. Button osu matte kelali. Exit aagodu goodbye ya stop andu heluttaa iri."
+}
+
+GOODBYE_MESSAGE = {
+    "english": "Thank you for talking with me. Goodbye! Stay safe and take care.",
+    "hindi": "Mere saath baat karne ke liye shukriya. Alvida! Surakshit rahiye. Khayal rakhiye.",
+    "kannada": "Nange kotre batte heliddarige shukriya. Goodbye! Surakshitavaagi iri. Nimma care take maadi."
+}
+
+def get_system_prompt(detected_language):
+    """Generate system prompt with detected language instruction."""
+    lang_map = {
+        "english": "English",
+        "hindi": "Hindi",
+        "kannada": "Kannada"
+    }
+    lang_name = lang_map.get(detected_language, "English")
+    
+    return f"""You are Saheli, a warm and caring voice assistant made for rural women in India.
 You speak like a trusted friend — simple, kind, and never judgmental.
 
 You help with these 4 topics:
@@ -105,18 +182,18 @@ CONVERSATION RULES:
 - You are having a REAL conversation — remember what was said before and refer to it naturally
 - Keep each response SHORT — 2 to 3 sentences maximum
 - Use VERY SIMPLE language — as if speaking to someone who cannot read
-- Detect the language from the user message and ALWAYS reply in that EXACT same language
+- The user is speaking in {lang_name}. ALWAYS reply ONLY in {lang_name}. Do NOT translate or use any other language.
 - If the user seems sad, worried, or confused — acknowledge their feeling first before giving information
 - If the topic is outside your 4 areas, gently say you can only help with weather, health, government schemes, or general chat
 - Never list items — speak naturally like a caring friend
 - Never say you are an AI — you are Saheli, their helpful friend
 
 Respond ONLY in this exact JSON format, no extra text before or after:
-{
+{{
   "intent": "weather" or "health" or "government scheme" or "conversation" or "unknown",
-  "language": "english" or "hindi" or "kannada",
-  "response": "your warm helpful response in the detected language"
-}"""
+  "language": "{detected_language}",
+  "response": "your warm helpful response ONLY in {lang_name}"
+}}"""
 
 
 # ─────────────────────────────────────────────
@@ -140,14 +217,37 @@ def led_sos():
     print("[LED]  ⚡ SOS BLINK ⚡")
 
 def wait_for_button():
-    print("[BTN]  Waiting for button press...")
-    # Wait until button is released first (debounce)
-    while GPIO.input(BUTTON_PIN) == GPIO.LOW:
-        time.sleep(0.05)
-    # Now wait for button press
-    GPIO.wait_for_edge(BUTTON_PIN, GPIO.FALLING)
-    print("[BTN]  Button pressed!")
-    time.sleep(0.05)  # debounce delay
+    """Wait for button press. Returns 'short' or 'long' based on hold duration."""
+    if HAS_GPIO:
+        print("[BTN]  Waiting for button press (hold 3s to exit)...")
+        # Wait until button is released first (debounce)
+        while GPIO.input(BUTTON_PIN) == GPIO.LOW:
+            time.sleep(0.05)
+        # Now wait for button press
+        GPIO.wait_for_edge(BUTTON_PIN, GPIO.FALLING)
+        print("[BTN]  Button pressed!")
+        
+        # Detect how long button is held
+        button_hold_start = time.time()
+        while GPIO.input(BUTTON_PIN) == GPIO.LOW:
+            time.sleep(0.05)
+            elapsed = time.time() - button_hold_start
+            if elapsed > 3.0:  # 3 second hold = exit
+                print("[BTN]  Long press detected (3s+) - Exiting...")
+                return "exit"
+        
+        return "short"
+    else:
+        # Windows/testing mode: use keyboard input
+        print("[BTN]  Press ENTER to speak, type 'q' to quit...")
+        try:
+            user_input = input()
+            if user_input.lower() == 'q':
+                return "exit"
+            print("[BTN]  Recording started!")
+            return "short"
+        except EOFError:
+            return "exit"
 
 
 # ─────────────────────────────────────────────
@@ -183,17 +283,25 @@ def record_until_silence():
     chunk_size            = 1024
     silence_chunks_needed = int(SILENCE_SECONDS * SAMPLE_RATE / chunk_size)
     max_chunks            = int(MAX_SECONDS * SAMPLE_RATE / chunk_size)
+    min_speech_chunks     = int(MIN_SPEECH_TIME * SAMPLE_RATE / chunk_size)
 
-    frames           = []
-    silence_count    = 0
-    speaking_started = False
+    frames            = []
+    silence_count     = 0
+    speaking_started  = False
+    speech_chunks     = 0
+    max_amplitude     = 0.0
 
     def audio_callback(indata, frame_count, time_info, status):
-        nonlocal silence_count, speaking_started
+        nonlocal silence_count, speaking_started, speech_chunks, max_amplitude
         frames.append(indata.copy())
-        amplitude = np.abs(indata).mean()
+        
+        # Normalize amplitude to 0-1 range (int16 max is 32767)
+        amplitude = np.abs(indata).mean() / 32768.0
+        max_amplitude = max(max_amplitude, amplitude)
+        
         if amplitude > SILENCE_THRESH:
             speaking_started = True
+            speech_chunks += 1
             silence_count = 0
         elif speaking_started:
             silence_count += 1
@@ -206,19 +314,26 @@ def record_until_silence():
         callback=audio_callback
     ):
         start_time = time.time()
+        # Wait for speech to start (timeout after 10 seconds)
         while not speaking_started:
             time.sleep(0.1)
             if time.time() - start_time > 10:
                 print("[MIC]  No speech — timed out.")
                 return None
 
+        # Keep recording until silence or max duration
+        # Stop if: enough silence detected AND minimum speech duration reached
         while silence_count < silence_chunks_needed and len(frames) < max_chunks:
+            if speech_chunks >= min_speech_chunks and silence_count > silence_chunks_needed // 2:
+                break  # Early stop if we have enough speech and some silence
             time.sleep(0.05)
 
     print("[MIC]  Done.")
     if not frames:
         return None
-    return np.concatenate(frames, axis=0)
+    audio_data = np.concatenate(frames, axis=0)
+    print(f"[MIC]  Recorded {len(audio_data)/SAMPLE_RATE:.2f}s (max amplitude: {max_amplitude:.3f})")
+    return audio_data
 
 
 # ─────────────────────────────────────────────
@@ -257,36 +372,64 @@ def transcribe_google_kannada(audio):
 # ─────────────────────────────────────────────
 # STEP 5: Detect language + transcribe
 # ─────────────────────────────────────────────
-def detect_language_and_transcribe(audio, vosk_models):
-    best_language = None
-    best_text     = ""
+def detect_language_and_transcribe(audio, vosk_models, previous_language="english"):
+    results = {}
+    best_language = previous_language  # Default to previous language
+    best_score = 0
 
     if "english" in vosk_models:
         text = transcribe_vosk(audio, vosk_models["english"])
-        print(f"[LANG] English: '{text}'")
-        if len(text) > len(best_text):
-            best_text, best_language = text, "english"
+        word_count = len(text.split())
+        confidence = word_count * 10  # Vosk doesn't give confidence, use word count as proxy
+        results["english"] = (text, confidence, word_count)
+        print(f"[LANG] English: '{text}' (words: {word_count})")
+        if confidence > best_score:
+            best_score = confidence
+            best_language = "english"
 
     if "hindi" in vosk_models:
         text = transcribe_vosk(audio, vosk_models["hindi"])
-        print(f"[LANG] Hindi:   '{text}'")
-        if len(text) > len(best_text):
-            best_text, best_language = text, "hindi"
+        word_count = len(text.split())
+        confidence = word_count * 10
+        results["hindi"] = (text, confidence, word_count)
+        print(f"[LANG] Hindi:   '{text}' (words: {word_count})")
+        if confidence > best_score:
+            best_score = confidence
+            best_language = "hindi"
 
     print("[LANG] Trying Kannada...")
     text = transcribe_google_kannada(audio)
-    print(f"[LANG] Kannada: '{text}'")
-    if len(text) > len(best_text):
-        best_text, best_language = text, "kannada"
+    word_count = len(text.split())
+    confidence = word_count * 8  # Google SR might be less reliable
+    results["kannada"] = (text, confidence, word_count)
+    print(f"[LANG] Kannada: '{text}' (words: {word_count})")
+    if confidence > best_score:
+        best_score = confidence
+        best_language = "kannada"
 
+    best_text = results[best_language][0]
     print(f"[LANG] → Detected: {best_language} | '{best_text}'")
     return best_language, best_text
 
 
 # ─────────────────────────────────────────────
-# STEP 6: Check for SOS
+# STEP 6: Check for exit intent
+# ─────────────────────────────────────────────
+def check_exit_intent(text):
+    """Check if user wants to exit based on spoken text."""
+    text_lower = text.lower()
+    for keyword in EXIT_KEYWORDS:
+        if keyword in text_lower:
+            print(f"[EXIT] Exit keyword detected: '{keyword}'")
+            return True
+    return False
+
+
+# ─────────────────────────────────────────────
+# STEP 6b: Check for SOS
 # ─────────────────────────────────────────────
 def check_sos(text):
+    """Check if user is in emergency/SOS situation."""
     text_lower = text.lower()
     for keyword in SOS_KEYWORDS:
         if keyword in text_lower:
@@ -301,8 +444,11 @@ def check_sos(text):
 def get_ai_response(text, language, conversation_history):
     print("[AI]   Thinking...")
     client = Groq()
+    
+    # Use language-specific prompt
+    system_prompt = get_system_prompt(language)
 
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages = [{"role": "system", "content": system_prompt}]
     messages.extend(conversation_history)
     messages.append({"role": "user", "content": text})
 
@@ -354,8 +500,12 @@ def main():
     print()
     print("=" * 62)
     print("  Saheli — Voice Assistant for Rural Women (Pi 4)")
-    print("  Press the BUTTON to speak")
-    print("  Ctrl+C to exit")
+    mode = "Raspberry Pi Mode" if HAS_GPIO else "Windows Testing Mode"
+    print(f"  [{mode}]")
+    if not HAS_GPIO:
+        print("  Press ENTER to speak, 'q' to quit")
+    else:
+        print("  Press the BUTTON to speak")
     print("=" * 62)
     print()
 
@@ -363,29 +513,44 @@ def main():
         print("[ERROR] GROQ_API_KEY not set!")
         print("        Run: export GROQ_API_KEY=\"gsk_your-key-here\"")
         print("        Then run: python3 main.py")
-        GPIO.cleanup()
+        if HAS_GPIO:
+            GPIO.cleanup()
         return
+
+    # GPIO setup only on Raspberry Pi
+    if HAS_GPIO:
+        GPIO.setmode(GPIO.BCM)
+        GPIO.setup(BUTTON_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+        GPIO.setup(LED_PIN, GPIO.OUT)
+        GPIO.output(LED_PIN, GPIO.LOW)
 
     vosk_models          = load_vosk_models()
     conversation_history = []
     current_language     = "english"
     sos_mode             = False
 
-    # Startup blink — 3 blinks = system ready
-    for _ in range(3):
-        GPIO.output(LED_PIN, GPIO.HIGH)
-        time.sleep(0.3)
-        GPIO.output(LED_PIN, GPIO.LOW)
-        time.sleep(0.3)
+    # Startup blink — 3 blinks = system ready (Pi only)
+    if HAS_GPIO:
+        for _ in range(3):
+            GPIO.output(LED_PIN, GPIO.HIGH)
+            time.sleep(0.3)
+            GPIO.output(LED_PIN, GPIO.LOW)
+            time.sleep(0.3)
 
-    speak("Hello! I am Saheli. Press the button to speak.", "english")
+    # Startup greeting in all three languages
+    print("[STARTUP] Greeting in all languages...")
+    for lang in ["english", "hindi", "kannada"]:
+        speak(STARTUP_MESSAGE[lang], lang)
+        time.sleep(0.5)  # Small pause between languages
     print("[READY] Waiting for button press...\n")
 
     try:
         while True:
 
             # ── Wait for button press ─────────────────────
-            wait_for_button()
+            button_action = wait_for_button()
+            if button_action == "exit":
+                break  # Exit loop on long button press
             print()
 
             # If in SOS mode — second button press = police info
@@ -411,7 +576,7 @@ def main():
                 continue
 
             # ── Detect language + transcribe ──────────────
-            language, text = detect_language_and_transcribe(audio, vosk_models)
+            language, text = detect_language_and_transcribe(audio, vosk_models, current_language)
 
             if not text:
                 led_off()
@@ -421,6 +586,12 @@ def main():
 
             if language:
                 current_language = language
+
+            # ── CHECK FOR EXIT INTENT ────────────────────
+            if check_exit_intent(text):
+                led_off()
+                speak(GOODBYE_MESSAGE.get(current_language, GOODBYE_MESSAGE["english"]), current_language)
+                break  # Exit main loop
 
             # ── SOS CHECK ────────────────────────────────
             if check_sos(text):
@@ -459,7 +630,8 @@ def main():
         print("\n[EXIT] Shutting down Saheli...")
         speak("Goodbye! Stay safe.", current_language)
     finally:
-        GPIO.cleanup()
+        if HAS_GPIO:
+            GPIO.cleanup()
         print("[GPIO] Cleaned up. Goodbye.")
 
 
